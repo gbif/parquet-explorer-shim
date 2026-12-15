@@ -20,8 +20,10 @@ Runs `sql` against dataset `{uuid}`'s datapackage at crawl `{attempt}`. Every re
 
 The two repositories are independent; this endpoint doesn't merge them, it tries local first and falls back whole-package to HDFS.
 
+Attempt directories may be removed or rewritten by other processes (e.g. crawl cleanup) while a query is running. If a query fails and the package now resolves differently or not at all, it is retried once against a freshly resolved package; if it is still gone, the response is `410 Gone` rather than a `400` carrying DuckDB's IO error.
+
 ### `POST /dataset/{uuid}/dwcdp/query`
-Same as above, but without an attempt number — resolves it itself by calling GBIF's pipelines history API (`GET {gbif.api-base-url}/pipelines/history/{uuid}/lastSuccessfulAttempt`) for the dataset's last successful crawl attempt, then runs the query exactly as the `{attempt}`-taking endpoint does.
+Same as above, but without an attempt number — resolves it itself by calling GBIF's pipelines history API (`GET {gbif.api-base-url}/pipelines/history/{uuid}/lastSuccessfulAttempt`) for the dataset's last successful crawl attempt, then runs the query exactly as the `{attempt}`-taking endpoint does. On a retry after a concurrent removal (see above), the last successful attempt is looked up again, so a query that raced the cleanup of an old attempt moves on to the newer one.
 
 SQL is restricted server-side to `SELECT` / `WITH` / `DESCRIBE` / `SHOW` / `EXPLAIN` / `SUMMARIZE`, single statement only — see `DuckDbQueryService`.
 

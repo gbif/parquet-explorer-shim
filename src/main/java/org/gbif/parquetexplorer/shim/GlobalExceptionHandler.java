@@ -1,5 +1,6 @@
 package org.gbif.parquetexplorer.shim;
 
+import org.gbif.parquetexplorer.shim.query.DatapackageGoneException;
 import org.gbif.parquetexplorer.shim.query.QueryBusyException;
 import org.gbif.parquetexplorer.shim.query.QueryExecutionException;
 import org.springframework.http.HttpStatus;
@@ -18,6 +19,11 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(QueryExecutionException.class)
     public ResponseEntity<String> handleQueryExecution(QueryExecutionException ex) {
         return ResponseEntity.badRequest().body(ex.getMessage());
+    }
+
+    @ExceptionHandler(DatapackageGoneException.class)
+    public ResponseEntity<String> handleDatapackageGone(DatapackageGoneException ex) {
+        return ResponseEntity.status(HttpStatus.GONE).body(ex.getMessage());
     }
 
     @ExceptionHandler(QueryBusyException.class)

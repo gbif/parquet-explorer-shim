@@ -25,6 +25,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.IntSupplier;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -65,6 +68,12 @@ import java.util.stream.Stream;
 public class DuckDbQueryController {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
+
+    private static final Logger log = Logger.getLogger(DuckDbQueryController.class.getName());
+
+    // First try plus one retry after a concurrent removal/rewrite of the
+    // datapackage — see runQuery.
+    private static final int MAX_QUERY_TRIES = 2;
 
     // Used only to fetch datapackage.json through our own /hdfs loopback (see
     // buildHdfsDatapackageViews) — separate from the RestTemplate
@@ -136,7 +145,8 @@ public class DuckDbQueryController {
             throw new IllegalArgumentException("Not a valid crawl attempt number: " + attempt);
         }
 
-        return runQuery(canonicalUuid, attemptNumber, request);
+        final int fixedAttempt = attemptNumber;
+        return runQuery(canonicalUuid, () -> fixedAttempt, request);
     }
 
     /**
@@ -151,8 +161,10 @@ public class DuckDbQueryController {
             @PathVariable String uuid,
             @RequestBody DatasetQueryRequest request) {
         String canonicalUuid = parseUuid(uuid);
-        int attemptNumber = fetchLastSuccessfulAttempt(canonicalUuid);
-        return runQuery(canonicalUuid, attemptNumber, request);
+        // Re-resolved on every try (see runQuery): if the attempt we picked is
+        // cleaned up mid-query because a newer crawl just succeeded, the
+        // retry moves on to that newer attempt instead of failing.
+        return runQuery(canonicalUuid, () -> fetchLastSuccessfulAttempt(canonicalUuid), request);
     }
 
     // UUID.toString() always returns the canonical lowercase form, so this
@@ -196,26 +208,78 @@ public class DuckDbQueryController {
         }
     }
 
-    /** Resolves the datapackage (local first, then HDFS) for one dataset/attempt and runs the query against it. */
-    private ResponseEntity<QueryResult> runQuery(String canonicalUuid, int attemptNumber, DatasetQueryRequest request) {
-        Path localPackageDir = Path.of(localBasePath).resolve(canonicalUuid).resolve(String.valueOf(attemptNumber)).normalize();
-        Map<String, List<String>> views;
-        if (Files.isRegularFile(localPackageDir.resolve("datapackage.json"))) {
-            views = buildLocalDatapackageViews(localPackageDir);
-        } else {
-            if (dwcdpRootPath == null || dwcdpRootPath.isBlank()) {
-                throw new IllegalArgumentException(
-                        "Dataset " + canonicalUuid + " attempt " + attemptNumber
-                                + " not found in the local repository, "
-                                + "and hdfs.dwcdp-root-path is not configured to check HDFS");
+    /**
+     * Resolves the datapackage (local first, then HDFS) for one dataset/attempt
+     * and runs the query against it.
+     *
+     * Crawl directories are managed by other processes (crawl cleanup, NFS
+     * sync, …) and can be removed or rewritten while a query is being planned
+     * or executed — DuckDB opens the resource files lazily, well after we
+     * resolved them. When a query fails, the package is resolved again: if it
+     * now resolves to different files, or no longer resolves at all, the
+     * failure is attributed to that concurrent change rather than to the
+     * caller's SQL, and the query is retried (re-resolving the attempt too,
+     * via attemptResolver). If the package is still gone after the last try,
+     * the caller gets 410 Gone instead of a raw DuckDB IO error. A failure
+     * against an unchanged package is a genuine query error and is rethrown
+     * as-is.
+     */
+    private ResponseEntity<QueryResult> runQuery(String canonicalUuid, IntSupplier attemptResolver,
+                                                 DatasetQueryRequest request) {
+        for (int tryNumber = 1; ; tryNumber++) {
+            int attemptNumber = attemptResolver.getAsInt();
+            Map<String, List<String>> views;
+            try {
+                views = resolveDatapackageViews(canonicalUuid, attemptNumber);
+            } catch (IllegalArgumentException e) {
+                if (tryNumber == 1) {
+                    throw e;
+                }
+                // Resolved fine on the previous try, but not any more.
+                throw new DatapackageGoneException("Dataset " + canonicalUuid + " attempt " + attemptNumber
+                        + " was removed while the query was running: " + e.getMessage(), e);
             }
-            String hdfsPackagePath = validateHdfsPath(
-                    trimTrailingSlash(dwcdpRootPath) + "/" + canonicalUuid + "/" + attemptNumber + "/datapackage");
-            views = buildHdfsDatapackageViews(hdfsPackagePath);
-        }
 
-        QueryResult result = queryService.queryMultiSource(views, request.sql());
-        return ResponseEntity.ok(result);
+            try {
+                return ResponseEntity.ok(queryService.queryMultiSource(views, request.sql()));
+            } catch (QueryExecutionException e) {
+                if (!sourcesChanged(canonicalUuid, attemptNumber, views)) {
+                    throw e;
+                }
+                if (tryNumber >= MAX_QUERY_TRIES) {
+                    throw new DatapackageGoneException("Dataset " + canonicalUuid + " attempt " + attemptNumber
+                            + " changed or was removed while the query was running; try again later", e);
+                }
+                log.log(Level.INFO, "Dataset {0} attempt {1} changed or was removed during a query; retrying",
+                        new Object[] {canonicalUuid, attemptNumber});
+            }
+        }
+    }
+
+    /** True if the package no longer resolves to exactly the files the failed query was planned against. */
+    private boolean sourcesChanged(String canonicalUuid, int attemptNumber, Map<String, List<String>> usedViews) {
+        try {
+            return !resolveDatapackageViews(canonicalUuid, attemptNumber).equals(usedViews);
+        } catch (IllegalArgumentException e) {
+            return true;
+        }
+    }
+
+    /** One view entry per resource of the dataset/attempt's datapackage, from local disk or, failing that, HDFS. */
+    private Map<String, List<String>> resolveDatapackageViews(String canonicalUuid, int attemptNumber) {
+        Path localPackageDir = Path.of(localBasePath).resolve(canonicalUuid).resolve(String.valueOf(attemptNumber)).normalize();
+        if (Files.isRegularFile(localPackageDir.resolve("datapackage.json"))) {
+            return buildLocalDatapackageViews(localPackageDir);
+        }
+        if (dwcdpRootPath == null || dwcdpRootPath.isBlank()) {
+            throw new IllegalArgumentException(
+                    "Dataset " + canonicalUuid + " attempt " + attemptNumber
+                            + " not found in the local repository, "
+                            + "and hdfs.dwcdp-root-path is not configured to check HDFS");
+        }
+        String hdfsPackagePath = validateHdfsPath(
+                trimTrailingSlash(dwcdpRootPath) + "/" + canonicalUuid + "/" + attemptNumber + "/datapackage");
+        return buildHdfsDatapackageViews(hdfsPackagePath);
     }
 
     /** Reads datapackage.json directly off disk and builds one view entry per resource. */

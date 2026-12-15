@@ -137,9 +137,11 @@ public class DuckDbQueryService {
         }
         Connection conn = borrow();
         boolean healthy = true;
+        List<String> createdViews = new ArrayList<>();
         try {
             for (Map.Entry<String, List<String>> entry : viewSources.entrySet()) {
                 try (Statement viewStmt = conn.createStatement()) {
+                    createdViews.add(entry.getKey());
                     viewStmt.execute("CREATE OR REPLACE VIEW " + entry.getKey() + " AS SELECT * FROM "
                             + readExpr(entry.getValue()));
                 }
@@ -159,10 +161,33 @@ public class DuckDbQueryService {
             throw new QueryExecutionException(e.getMessage(), e);
         } finally {
             if (healthy) {
+                healthy = dropViews(conn, createdViews);
+            }
+            if (healthy) {
                 pool.offer(conn);
             } else {
                 replaceBroken(conn);
             }
+        }
+    }
+
+    /**
+     * Removes this request's views before the connection goes back to the
+     * pool. Left in place, they would outlive the request: a later query on
+     * the same connection (for another dataset or attempt) could still
+     * resolve a view name to this request's files — which may since have
+     * been deleted by crawl cleanup, or simply belong to a different dataset.
+     * Returns false if the connection should be discarded instead.
+     */
+    private boolean dropViews(Connection conn, List<String> viewNames) {
+        try (Statement st = conn.createStatement()) {
+            for (String viewName : viewNames) {
+                st.execute("DROP VIEW IF EXISTS " + viewName);
+            }
+            return true;
+        } catch (SQLException e) {
+            log.log(Level.WARNING, "Failed to drop query views; discarding connection", e);
+            return false;
         }
     }
 

@@ -94,7 +94,7 @@ public class WebHdfsRangeShimController {
         String hdfsPath = extractAndValidatePath(pathFromRequest(request));
 
         URI statusUri = UriComponentsBuilder
-                .fromHttpUrl(webhdfsBaseUrl + hdfsPath)
+                .fromUriString(webhdfsBaseUrl + hdfsPath)
                 .queryParam("op", "GETFILESTATUS")
                 .queryParamIfPresent("user.name", optionalUser())
                 .queryParamIfPresent("namenoderpcaddress", optionalNamenodeRpcAddress())
